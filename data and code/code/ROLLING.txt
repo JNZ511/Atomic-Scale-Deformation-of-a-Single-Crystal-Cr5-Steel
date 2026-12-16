@@ -1,0 +1,156 @@
+# Initialize the simulation
+units  metal
+boundary  p p s
+atom_style  atomic
+neighbor	2 bin
+timestep  0.001
+
+# Read the binary restart from RELAX.txt
+read_restart  restart33.xyz
+
+log  33.equil
+
+change_box all x delta 0 135 z delta 0 100 units box
+
+# Initial workpiece dimensions in angstroms: 300.9825 x 143.325 x 143.325
+
+lattice diamond 3.52
+region roller cylinder y 370.9825 178.325 60 51.6625 91.6625 units box  # Roller radius 6 nm, width 4 nm, nominal rolling depth 2.5 nm
+create_atoms 3 region roller
+
+# Define regions and atom groups
+region boundary1 block 0 300.9825 0 143.325 0 10 units box
+region boundary2 block 0 10 0 143.325 10 143.325 units box
+region boundary union 2 boundary1 boundary2
+
+region temp_layer1 block 10 300.9825 0 143.325 10 20 units box
+region temp_layer2 block 10 20 0 143.325 20 143.325 units box
+region temp_layer union 2 temp_layer1 temp_layer2
+
+region newton_layer block 20 300.9825 0 143.325 20 143.325 units box
+
+region Cr5 union 3 boundary temp_layer newton_layer
+region piece union 2 temp_layer newton_layer
+
+group roller region roller
+group boundary region boundary
+group temp_layer region temp_layer
+group newton_layer region newton_layer
+group Cr5 region Cr5
+group piece region piece
+
+# Define interatomic potentials
+pair_style hybrid morse 2.5 eam/cd tersoff
+pair_coeff * * eam/cd FeCr.cdeam Fe Cr NULL
+pair_coeff * * tersoff SiC.tersoff NULL NULL C
+pair_coeff 1 3 morse 1.005664 1.97175 2.649299  # Fe-C Morse parameters
+pair_coeff 2 3 morse 1.034172 2.06355 2.617589
+
+# Monitor the Newtonian layer and fix the boundary atoms
+compute 1 newton_layer temp
+velocity boundary set 0 0 0
+fix 1 boundary setforce 0 0 0
+
+# Compute atomic displacements
+compute dis newton_layer displace/atom
+
+# Calculate interactions between the roller and the Newtonian layer
+compute zyn roller group/group newton_layer
+variable zyn atom c_zyn  # Interaction energy
+variable zyn_x atom c_zyn[1]  # Force components along x, y and z follow
+variable zyn_y atom c_zyn[2]
+variable zyn_z atom c_zyn[3]
+
+# Compute per-atom Voronoi volumes
+compute Vor newton_layer voronoi/atom
+
+# Calculate per-atom stress components
+compute spa newton_layer stress/atom NULL
+variable spaxx atom c_spa[1]/(c_Vor[1]+0.01)*(1/10000)  # Normal stress along x
+variable spayy atom c_spa[2]/(c_Vor[1]+0.01)*(1/10000)
+variable spazz atom c_spa[3]/(c_Vor[1]+0.01)*(1/10000)  # Normal stress along z
+variable spaxy atom c_spa[4]/(c_Vor[1]+0.01)*(1/10000)
+variable spaxz atom c_spa[5]/(c_Vor[1]+0.01)*(1/10000)
+variable spayz atom c_spa[6]/(c_Vor[1]+0.01)*(1/10000)
+variable Mises atom sqrt(((v_spaxx-v_spayy)^2+(v_spayy-v_spazz)^2+(v_spaxx-v_spazz)^2+6*(v_spaxy^2+v_spayz^2+v_spaxz^2))/2)  # Equivalent von Mises stress
+variable Hydrostatic atom (v_spaxx+v_spayy+v_spazz)/3  # Hydrostatic stress
+
+# Compute temperature and energy per atom in the Newtonian layer
+compute KE newton_layer ke/atom  # Kinetic energy
+compute PE newton_layer pe/atom  # Potential energy
+variable kBe equal 8.625e-5  # Boltzmann constant used in this input in eV/K
+variable TEMP1 atom c_KE/1.5/${kBe}  # Temperature estimate from atomic kinetic energy
+variable Etotal atom c_KE+c_PE  # Sum of kinetic and potential energies
+
+# Compute forces on the roller
+compute fx0 roller reduce sum fx  # Sum the x components over all roller atoms
+compute fy0 roller reduce sum fy
+compute fz0 roller reduce sum fz
+variable fxx equal c_fx0  # Tangential force
+variable fyy equal c_fy0  # Lateral force
+variable fzz equal c_fz0  # Normal force
+
+# Compute mean squared displacement after removing center-of-mass motion
+compute jfwy newton_layer msd com yes
+variable msdx equal c_jfwy[1]
+variable msdy equal c_jfwy[2]
+variable msdz equal c_jfwy[3]
+variable msd equal c_jfwy[4]
+variable istep equal step
+
+# Sum Voronoi volumes in the Newtonian layer
+compute tj newton_layer voronoi/atom
+compute sumtj newton_layer reduce sum c_tj[1]
+variable totalV equal c_sumtj
+
+# Configure thermodynamic output
+thermo 100
+thermo_style  custom step temp pe ke etotal press lx ly lz c_zyn c_zyn[1] c_zyn[2] c_zyn[3] v_totalV
+
+# Locate the rotation axis through the roller center of mass
+variable Urx equal xcm(roller,x)
+variable Ury equal xcm(roller,y)
+variable Urz equal xcm(roller,z)
+
+# Write the step, force components and mean squared displacements
+fix 4 all print 5000 "${istep} ${fxx} ${fyy} ${fzz} ${msdx} ${msdy} ${msdz} ${msd}" file 189rcf.txt screen no
+
+# Record atomic properties during rolling
+dump 1 all custom 5000 dump.189189.* id type x y z vx vy vz v_Mises v_Hydrostatic v_TEMP1 c_KE c_PE  v_Etotal v_spaxx v_spazz c_dis[2] c_dis[3] c_dis[4] c_dis[1]
+# fix 7 roller move linear n 0 0 units box # Disabled translation example with a speed scale of 100 m/s
+# fix 8 roller move rotate ${Urx} ${Ury} ${Urz} 0 1 0 100 units box # Disabled rotation example with a period of 100 ps
+fix 9 roller move transrot -2 0 0 ${Urx} ${Ury} ${Urz}  0 1 0 100 units box  # Translation velocity, point on the rotation axis, axis direction and period
+fix 10 roller nve/noforce
+fix 11 temp_layer nvt temp 300 300 0.1
+fix 12 newton_layer nve
+run 125000
+undump 1
+unfix 9
+unfix 10
+unfix 11
+unfix 12
+reset_timestep 0
+
+delete_atoms group roller  # Remove the roller before evaluating residual stress
+
+# Relax after unloading
+fix 13 all nve
+
+# Compute residual stress
+compute p newton_layer stress/atom NULL
+compute volum newton_layer voronoi/atom
+variable Pxx atom c_p[1]/(c_volum[1]+0.01)*(1/10000)
+variable Pyy atom c_p[2]/(c_volum[1]+0.01)*(1/10000)
+variable Pzz atom c_p[3]/(c_volum[1]+0.01)*(1/10000)
+variable Pxy atom c_p[4]/(c_volum[1]+0.01)*(1/10000)
+variable Pxz atom c_p[5]/(c_volum[1]+0.01)*(1/10000)
+variable Pyz atom c_p[6]/(c_volum[1]+0.01)*(1/10000)
+variable Residualstress atom sqrt(((v_Pxx-v_Pyy)^2+(v_Pyy-v_Pzz)^2+(v_Pxx-v_Pzz)^2+6*(v_Pxy^2+v_Pxz^2+v_Pyz^2))/2)
+dump 1 all custom 50000 dump.Residualstress.* id type x y z  v_Residualstress
+
+# Output the pressure tensor components
+thermo_style custom step temp etotal press pxx pyy pzz pxy pxz pyz
+
+run 50000
+
+
